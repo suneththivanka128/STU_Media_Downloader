@@ -14,8 +14,13 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-# Check for virtual environment
-if [ ! -d "backend/venv" ]; then
+# Check for a usable virtual environment. Virtual environments are not portable
+# between machines, so recreate one whose interpreter cannot run here.
+VENV_PYTHON="backend/venv/bin/python"
+if [ ! -x "$VENV_PYTHON" ] || ! "$VENV_PYTHON" -c "import sys" >/dev/null 2>&1; then
+    if [ -e "backend/venv" ]; then
+        rm -rf "backend/venv"
+    fi
     echo "📦 Creating virtual environment and installing dependencies..."
     python3 -m venv backend/venv
     ./backend/venv/bin/pip install --upgrade pip

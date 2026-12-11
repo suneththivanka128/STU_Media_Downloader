@@ -63,6 +63,7 @@ backend/.server.pid
 
 # Development & Internal Documentation
 Dev_Doc/
+/SESSION_HANDOFF.md
 
 # Operating System Files
 .DS_Store

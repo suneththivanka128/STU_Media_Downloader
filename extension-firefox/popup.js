@@ -3,14 +3,18 @@
 // Firefox MV2 badge API (browserAction); falls back to action if ever run as MV3.
 const badgeApi = chrome.browserAction || chrome.action;
 
-const API_BASE = "http://127.0.0.1:5000";
+let API_BASE = "http://127.0.0.1:5000";
 
 let isBackendOnline = false;
 let currentTaskId = null;
-let activeEventSource = null;
+let activeEventSource = null;         // kept for backward-compat (single-task restore path)
+const eventSourceMap = new Map();     // taskId → EventSource  (all concurrent tasks)
 let historyCurrentPage = 1;
 let scannedMediaData = null;
 let currentPageReferer = ""; // Tracks the page URL (HTTP Referer) captured at badge-click time
+let siteRules = [];
+let editingSiteRuleId = null;
+let mainMediaSettingsCustomized = false;
 
 // DOM Elements
 const serverStatus = document.getElementById("serverStatus");
@@ -35,6 +39,7 @@ const previewCard = document.getElementById("previewCard");
 const previewThumb = document.getElementById("previewThumb");
 const previewTitle = document.getElementById("previewTitle");
 const previewDuration = document.getElementById("previewDuration");
+const previewSource = document.getElementById("previewSource");
 
 const formatSelect = document.getElementById("formatSelect");
 const qualitySelect = document.getElementById("qualitySelect");
@@ -69,7 +74,7 @@ const btnCheckAppUpdate = document.getElementById("btnCheckAppUpdate");
 const appUpdateIcon = document.getElementById("appUpdateIcon");
 const appUpdateText = document.getElementById("appUpdateText");
 
-let currentAppVersion = "1.2.1";
+let currentAppVersion = "1.2.2";
 let isDevEnvironment = false;
 
 // Settings Elements
@@ -77,7 +82,13 @@ const settingConcurrent = document.getElementById("settingConcurrent");
 const settingConnections = document.getElementById("settingConnections");
 const settingFormat = document.getElementById("settingFormat");
 const settingQuality = document.getElementById("settingQuality");
+const settingOverlayEnabled = document.getElementById("settingOverlayEnabled");
+const settingOverlayStyle = document.getElementById("settingOverlayStyle");
+const settingOverlayOpacity = document.getElementById("settingOverlayOpacity");
+const settingOverlayOpacityText = document.getElementById("settingOverlayOpacityText");
+const settingHlsEnabled = document.getElementById("settingHlsEnabled");
 const settingDownloadDir = document.getElementById("settingDownloadDir");
+const settingServerPort = document.getElementById("settingServerPort");
 const settingDownloadDirText = document.getElementById("settingDownloadDirText");
 const settingCustomDirDisplay = document.getElementById("settingCustomDirDisplay");
 const btnBrowseFolder = document.getElementById("btnBrowseFolder");
@@ -96,6 +107,22 @@ const btnClearStreams = document.getElementById("btnClearStreams");
 const settingsPanel   = document.getElementById("settingsPanel");
 const btnToggleSettings = document.getElementById("btnToggleSettings");
 const btnCloseSettings  = document.getElementById("btnCloseSettings");
+const btnAddSiteRule = document.getElementById("btnAddSiteRule");
+const btnCancelSiteRule = document.getElementById("btnCancelSiteRule");
+const btnSaveSiteRule = document.getElementById("btnSaveSiteRule");
+const siteRuleEditor = document.getElementById("siteRuleEditor");
+const siteRuleId = document.getElementById("siteRuleId");
+const siteRuleName = document.getElementById("siteRuleName");
+const siteRuleMatch = document.getElementById("siteRuleMatch");
+const siteRuleFormat = document.getElementById("siteRuleFormat");
+const siteRuleQuality = document.getElementById("siteRuleQuality");
+const siteRuleConnections = document.getElementById("siteRuleConnections");
+const siteRuleConnectionsDefault = document.getElementById("siteRuleConnectionsDefault");
+const siteRuleAria2 = document.getElementById("siteRuleAria2");
+const siteRuleHls = document.getElementById("siteRuleHls");
+const siteRuleAria2Default = document.getElementById("siteRuleAria2Default");
+const siteRuleHlsDefault = document.getElementById("siteRuleHlsDefault");
+const siteRulesList = document.getElementById("siteRulesList");
 
 // Torrent & FTP Tab
 const torrentUrlInput  = document.getElementById("torrentUrlInput");
@@ -130,17 +157,29 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Health check runs lazily (when ⚙️ settings panel opens).
   // But we still need a quick silent ping so download actions work correctly.
   checkServerHealth().catch(() => {});
-  await loadAndApplySettings();
+  try {
+    await loadAndApplySettings();
+  } catch (error) {
+    console.error("Could not load extension settings:", error);
+  }
   await initializeMediaInput();
   await restoreActiveQueue();
   await loadDetectedStreams();
 });
 
 async function checkServerHealth() {
-  try {
-    const res = await fetch(`${API_BASE}/health`, { method: "GET", signal: AbortSignal.timeout(3000) });
-    if (res.ok) {
+  const preferred = settingServerPort ? parseInt(settingServerPort.value, 10) : 5000;
+  const storedPort = Number.isInteger(preferred) ? preferred : 5000;
+  const ports = [storedPort, 5000, 5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010];
+  for (const port of [...new Set(ports)]) {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) continue;
+    try {
+      const base = `http://127.0.0.1:${port}`;
+      const res = await fetch(`${base}/health`, { method: "GET", signal: AbortSignal.timeout(1500) });
+      if (!res.ok) continue;
       const data = await res.json();
+      if (data.status !== "ok") continue;
+      API_BASE = base;
       isBackendOnline = true;
       if (statusDot) statusDot.className = "status-dot online";
       if (statusText) statusText.textContent = "Online";
@@ -154,13 +193,14 @@ async function checkServerHealth() {
         isDevEnvironment = Boolean(data.is_dev);
         handleAppVersionNotice(data.app_version, data.is_dev);
       }
-      if (settingServerStatus) settingServerStatus.textContent = "Server active on port 5000";
+      if (settingServerStatus) settingServerStatus.textContent = `Server active on port ${data.server_port || port}`;
+      if (settingServerPort) settingServerPort.value = String(data.server_port || port);
       if (btnShutdownServer) btnShutdownServer.disabled = false;
       if (btnCheckAppUpdate) btnCheckAppUpdate.disabled = false;
       return true;
+    } catch (_) {
+      // Try the next candidate port.
     }
-  } catch (err) {
-    // Offline
   }
   isBackendOnline = false;
   if (statusDot) statusDot.className = "status-dot offline";
@@ -260,24 +300,49 @@ function switchTab(targetId) {
 async function initializeMediaInput() {
   if (!chrome || !chrome.storage || !chrome.storage.local) return;
 
-  // Get the active tab first — we need it to do per-tab stream lookup
-  let activeTab = null;
-  try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    activeTab = tab || null;
-  } catch (_) {}
+  chrome.storage.local.get(["detectedMedia", "detectedM3u8", "pageUrl"], async (res) => {
+    const dm = res.detectedMedia;
 
-  chrome.storage.local.get(["detectedMedia", "detectedM3u8", "pageUrl"], (res) => {
+    // Load direct media immediately; looking up the active tab is only needed
+    // for per-tab captured streams and can otherwise delay the badge-click scan.
+    if (dm && !dm.isHLSPage) {
+      let candidate = dm.url || "";
+      if (candidate.startsWith("blob:") || candidate.startsWith("data:")) {
+        candidate = dm.pageUrl || "";
+      }
+      if (dm.pageUrl) currentPageReferer = dm.pageUrl;
+
+      if (candidate && (Date.now() - (dm.timestamp || 0) < 300000)) {
+        mediaUrlInput.value = candidate;
+        chrome.storage.local.remove(["detectedMedia"]);
+        triggerScan(candidate);
+        return;
+      }
+
+      chrome.storage.local.remove(["detectedMedia"]);
+      currentPageReferer = "";
+    }
+
+    let activeTab = null;
+    const sourceTabIdParam = new URLSearchParams(window.location.search).get("sourceTabId");
+    const sourceTabId = sourceTabIdParam === null ? NaN : Number(sourceTabIdParam);
+    if (Number.isInteger(sourceTabId) && sourceTabId >= 0) {
+      activeTab = { id: sourceTabId };
+    } else {
+      try {
+        activeTab = await queryActiveTab();
+      } catch (error) {
+        console.warn("Could not identify the active tab for captured streams:", error);
+      }
+    }
 
     // ── Priority 1: badge click from content.js overlay ─────────────────────
     if (res.detectedMedia) {
-      const dm = res.detectedMedia;
-
       // ── HLS/blob page (vixeo.io etc.) ─────────────────────────────────────
       // blob: URL → real stream is in .ts/.m3u8 network requests (background.js).
       // Check per-tab streams first. If found → M3U8 mode immediately.
-      // If NOT found → fall back to scanning the page URL (yt-dlp may handle it,
-      // e.g. YouTube, Vimeo). The HLS wait message only shows if the scan also fails.
+      // If NOT found → fall back to scanning the page URL. The HLS wait message
+      // only shows if the scan also fails.
       if (dm.isHLSPage) {
         chrome.storage.local.remove(["detectedMedia"]);
         currentPageReferer = dm.pageUrl || "";
@@ -295,7 +360,7 @@ async function initializeMediaInput() {
               triggerScan(fresh[0].url);
               renderDetectedStreams(streams, activeTab.id);
             } else {
-              // ⬇ No streams yet → try scanning the page URL (YouTube etc. work via yt-dlp)
+              // ⬇ No streams yet → try scanning the page URL.
               // If that scan also fails, triggerScan will call showHLSWaitMessage automatically.
               const pageUrl = dm.pageUrl || "";
               if (pageUrl) {
@@ -313,23 +378,6 @@ async function initializeMediaInput() {
           }
         }
         return;
-      }
-
-      // ── Normal page with a real media URL ─────────────────────────────────
-      let candidate = dm.url || "";
-      if (candidate.startsWith("blob:") || candidate.startsWith("data:")) {
-        candidate = dm.pageUrl || "";
-      }
-      if (dm.pageUrl) currentPageReferer = dm.pageUrl;
-
-      if (candidate && (Date.now() - (dm.timestamp || 0) < 300000)) {
-        mediaUrlInput.value = candidate;
-        triggerScan(candidate);
-        chrome.storage.local.remove(["detectedMedia"]);
-        return;
-      } else {
-        chrome.storage.local.remove(["detectedMedia"]);
-        currentPageReferer = "";
       }
     }
 
@@ -425,7 +473,7 @@ async function loadDetectedStreams() {
   if (!chrome || !chrome.tabs || !chrome.storage) return;
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = await queryActiveTab();
     if (!tab || !tab.id) return;
 
     const key = `streams_tab_${tab.id}`;
@@ -478,10 +526,15 @@ function renderDetectedStreams(streams, tabId) {
     let originHost = "";
     try { originHost = new URL(stream.pageUrl).hostname; } catch (_) {}
 
+    const streamIcon = stream.type === "video" ? "🎬" : (stream.type === "dash" ? "⚡" : "📡");
+    const streamTypeLabel = stream.label || (stream.type === "video" ? "Video (MP4)" : "HLS Stream");
+
     setHtml(item, `
-      <span class="detected-stream-icon">📡</span>
+      <span class="detected-stream-icon">${streamIcon}</span>
       <div class="detected-stream-info">
-        <div class="detected-stream-label" title="${escapeHtml(stream.url)}">${escapeHtml(displayUrl)}</div>
+        <div class="detected-stream-label" title="${escapeHtml(stream.url)}">
+          <strong style="color:var(--color-primary, #6366f1);">${escapeHtml(streamTypeLabel)}:</strong> ${escapeHtml(displayUrl)}
+        </div>
         ${originHost ? `<div class="detected-stream-origin">🌐 ${escapeHtml(originHost)}</div>` : ""}
       </div>
       <button class="btn-use-stream" data-idx="${idx}">⚡ Use</button>
@@ -512,7 +565,7 @@ function renderDetectedStreams(streams, tabId) {
 
 /**
  * Pre-fill the Media tab with a detected stream URL and its referer,
- * then trigger the HLS detection path in triggerScan().
+ * then trigger the stream detection path in triggerScan().
  */
 function useDetectedStream(stream) {
   mediaUrlInput.value = stream.url;
@@ -528,27 +581,70 @@ function useDetectedStream(stream) {
   }
   let host = "";
   try { host = new URL(stream.pageUrl).hostname; } catch (_) {}
-  showToast(`⚡ HLS stream loaded${host ? " from " + host : ""}`);
+  const streamName = stream.label || (stream.type === "video" ? "Video stream" : "HLS stream");
+  showToast(`⚡ ${streamName} loaded${host ? " from " + host : ""}`);
+}
+
+function queryActiveTab() {
+  return new Promise((resolve, reject) => {
+    if (typeof chrome === "undefined" || !chrome.tabs?.query) {
+      reject(new Error("Tabs API is unavailable"));
+      return;
+    }
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const error = chrome.runtime?.lastError;
+      if (error) {
+        reject(new Error(error.message));
+        return;
+      }
+      resolve(Array.isArray(tabs) ? tabs[0] || null : null);
+    });
+  });
+}
+
+function getLocalStorage(keys) {
+  return new Promise((resolve, reject) => {
+    if (typeof chrome === "undefined" || !chrome.storage?.local?.get) {
+      reject(new Error("Extension storage API is unavailable"));
+      return;
+    }
+
+    chrome.storage.local.get(keys, (items) => {
+      const error = chrome.runtime?.lastError;
+      if (error) {
+        reject(new Error(error.message));
+        return;
+      }
+      resolve(items);
+    });
+  });
 }
 
 async function fetchActiveTabUrl() {
+  if (typeof chrome === "undefined" || !chrome.tabs) {
+    showToast("Cannot access browser tabs");
+    return;
+  }
+
+  let tab;
   try {
-    if (chrome && chrome.tabs) {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (tab && tab.url && (tab.url.startsWith("http://") || tab.url.startsWith("https://"))) {
-        mediaUrlInput.value = tab.url;
-        showToast("Active tab URL loaded ⚡ Scanning...");
-        triggerScan(tab.url);
-      } else {
-        showToast("No valid web URL found in current tab");
-      }
-    } else {
-      showToast("Cannot access browser tabs");
-    }
+    tab = await queryActiveTab();
   } catch (e) {
     console.warn("Could not query active tab:", e);
     showToast("Unable to fetch current tab URL");
+    return;
   }
+
+  if (!tab?.url || (!tab.url.startsWith("http://") && !tab.url.startsWith("https://"))) {
+    showToast("No valid web URL found in current tab");
+    return;
+  }
+
+  mediaUrlInput.value = tab.url;
+  mainMediaSettingsCustomized = false;
+  showToast("Active tab URL loaded ⚡ Scanning...");
+  triggerScan(tab.url);
 }
 
 function setupEventListeners() {
@@ -626,6 +722,8 @@ function setupEventListeners() {
       const text = await readClipboardText();
       if (text) {
         mediaUrlInput.value = text;
+        mainMediaSettingsCustomized = false;
+        applyMatchingSiteRule(text);
         mediaUrlInput.focus();
         showToast("URL pasted! Click 'Scan Media' or press Enter 🔍");
       } else {
@@ -670,6 +768,12 @@ function setupEventListeners() {
     speedBadge.textContent = `⚡ ${val}x Connections`;
   });
 
+  if (settingOverlayOpacity) {
+    settingOverlayOpacity.addEventListener("input", (e) => {
+      if (settingOverlayOpacityText) settingOverlayOpacityText.textContent = `${e.target.value}%`;
+    });
+  }
+
   btnStartDownload.addEventListener("click", startDownload);
 
   // History Event Listeners
@@ -685,6 +789,44 @@ function setupEventListeners() {
 
   // Settings Save & Open Folder Listener
   btnSaveSettings.addEventListener("click", saveSettings);
+  if (btnAddSiteRule) btnAddSiteRule.addEventListener("click", openSiteRuleEditor);
+  if (btnCancelSiteRule) btnCancelSiteRule.addEventListener("click", closeSiteRuleEditor);
+  if (btnSaveSiteRule) btnSaveSiteRule.addEventListener("click", saveSiteRule);
+  if (siteRuleAria2 && siteRuleConnections) {
+    const syncRuleConnections = () => {
+      const ariaOverride = siteRuleAria2Default ? !siteRuleAria2Default.checked : true;
+      siteRuleConnections.disabled = !ariaOverride || !siteRuleAria2.checked;
+      siteRuleConnections.title = siteRuleAria2.checked
+        ? "aria2c connection count"
+        : "Enable aria2c to configure connections";
+    };
+    siteRuleAria2.addEventListener("change", syncRuleConnections);
+    if (siteRuleAria2Default) siteRuleAria2Default.addEventListener("change", syncRuleConnections);
+    if (siteRuleConnectionsDefault) siteRuleConnectionsDefault.addEventListener("change", () => {
+      siteRuleConnections.disabled = siteRuleConnectionsDefault.checked;
+    });
+    syncRuleConnections();
+  }
+  if (siteRuleAria2 && siteRuleAria2Default) {
+    siteRuleAria2Default.addEventListener("change", () => {
+      siteRuleAria2.disabled = siteRuleAria2Default.checked;
+    });
+  }
+  if (siteRuleHls && siteRuleHlsDefault) {
+    siteRuleHlsDefault.addEventListener("change", () => {
+      siteRuleHls.disabled = siteRuleHlsDefault.checked;
+    });
+  }
+
+  [formatSelect, qualitySelect, connectionsSlider].forEach((control) => {
+    if (control) control.addEventListener("change", () => { mainMediaSettingsCustomized = true; });
+  });
+  if (connectionsSlider) connectionsSlider.addEventListener("input", () => { mainMediaSettingsCustomized = true; });
+  if (mediaUrlInput) mediaUrlInput.addEventListener("input", () => {
+    mainMediaSettingsCustomized = false;
+    if (!mainMediaSettingsCustomized) applyMatchingSiteRule(mediaUrlInput.value.trim());
+  });
+
   if (btnOpenDownloadsFolder) {
     btnOpenDownloadsFolder.addEventListener("click", () => openFolder(""));
   }
@@ -791,6 +933,28 @@ function setupEventListeners() {
   // Server Shutdown Listener
   if (btnShutdownServer) {
     btnShutdownServer.addEventListener("click", shutdownBackendServer);
+  }
+
+  // Real-time listener: detect new streams while the popup is open and update UI immediately
+  if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName === "local") {
+        chrome.tabs.query({ active: true, currentWindow: true }, ([tab]) => {
+          if (!tab || !tab.id) return;
+          const tabKey = `streams_tab_${tab.id}`;
+          if (changes[tabKey] && changes[tabKey].newValue) {
+            const streams = Array.isArray(changes[tabKey].newValue) ? changes[tabKey].newValue : [];
+            if (streams.length > 0) {
+              renderDetectedStreams(streams, tab.id);
+              // Auto-fill top stream if popup was in waiting state or input is empty
+              if (!mediaUrlInput.value || (previewTitle && previewTitle.textContent.includes("Play Video First"))) {
+                useDetectedStream(streams[0]);
+              }
+            }
+          }
+        });
+      }
+    });
   }
 }
 
@@ -1155,53 +1319,119 @@ async function checkEngineUpdate() {
 
 async function triggerScan(url) {
   if (!url || url.startsWith("blob:") || url.startsWith("data:")) return;
+  if (!mainMediaSettingsCustomized) {
+    try {
+      applyMatchingSiteRule(url);
+    } catch (e) {
+      console.error("Could not apply site settings; continuing with defaults:", e);
+      showToast("Site settings unavailable; scanning with defaults");
+    }
+  }
 
-  // ── M3U8 / HLS direct stream ───────────────────────────────────────────────
-  // Raw M3U8 URLs can't be scanned with yt-dlp -J. Show an HLS-ready card
-  // and let the user start the download directly — no /info call needed.
+  // ── M3U8 / HLS / DASH / Direct Video stream ─────────────────────────────
+  // Try /info first so we can show the real title, duration, and quality list.
+  // Fall back to a generic stream card when /info can't extract metadata
+  // (e.g. live streams, token-protected CDNs, Facebook CDN direct MP4).
   const isM3U8 = /\.m3u8(\?|$|#)/i.test(url) ||
                  /\/hls\//i.test(url) ||
                  /index-v\d+-a\d+\.m3u8/i.test(url);
+  const isDash = /\.mpd(\?|$|#)/i.test(url) || /\/dash\//i.test(url);
+  const isDirectVideo = /fbcdn\.net/i.test(url) || /\.(mp4|webm|mkv|m4v)(\?|$|#)/i.test(url) || /\.ts(\?|$|#)/i.test(url);
+  const isStream = isM3U8 || isDash || isDirectVideo;
 
-  if (isM3U8) {
-    scannedMediaData = { title: "HLS Stream", thumbnail: "", duration: "", formats: [] };
-
-    // Build a friendly referer label
+  if (isStream) {
+    // Build a friendly referer label used in fallback card & toast
     let refererHost = "";
     if (currentPageReferer) {
       try { refererHost = new URL(currentPageReferer).hostname; } catch (_) {}
     }
 
-    // Populate preview card
-    previewTitle.textContent  = "HLS Stream (M3U8)";
-    previewThumb.src          = "icons/icon-128.png";
-    previewDuration.textContent = refererHost ? `🌐 ${refererHost}` : "Live / Stream";
+    const defaultTitle = isM3U8
+      ? "HLS Stream"
+      : (isDash ? "DASH Stream" : (/fbcdn/i.test(url) ? "Facebook Video" : "Video Stream"));
+    const defaultBadge = isM3U8
+      ? "📡 HLS Stream"
+      : (isDash ? "⚡ DASH Stream" : (/fbcdn/i.test(url) ? "🎬 Facebook Video" : "🎬 Video Stream"));
+    const defaultBtnLabel = isM3U8
+      ? "📡 Download HLS Stream"
+      : "🚀 Download Media Stream";
 
-    // Update the source badge to show HLS
+    // ── Show a "Scanning…" state immediately so the UI feels responsive ──────
+    scannedMediaData = { title: defaultTitle, thumbnail: "", duration: "", formats: [] };
+    previewTitle.textContent      = `⚡ ${defaultTitle} — Loading details…`;
+    previewThumb.src              = "icons/icon-128.png";
+    previewDuration.textContent   = refererHost ? `🌐 ${refererHost}` : "Live / Stream";
     if (previewSource) {
-      previewSource.textContent = "📡 HLS Stream";
+      previewSource.textContent = defaultBadge;
       previewSource.className   = "badge badge-success";
     }
-
     previewCard.classList.remove("hidden");
-
-    // Label the download button to reassure the user
     if (btnStartDownload) {
-      btnStartDownload.innerHTML = `<span>📡 Download HLS Stream</span>`;
+      btnStartDownload.innerHTML = `<span>${escapeHtml(defaultBtnLabel)}</span>`;
     }
 
-    showToast(
-      refererHost
-        ? `⚡ HLS stream ready — referer: ${refererHost}`
-        : `⚡ HLS/M3U8 stream detected — ready to download!`
-    );
+    // Show spinner while we query /info
+    scanSpinner.classList.remove("hidden");
+    scanBtnText.textContent = "Scanning…";
+    btnScanMedia.disabled   = true;
+
+    try {
+      // ── Try /info to get real title / duration / quality formats ────────────
+      if (!isBackendOnline) {
+        const ok = await checkServerHealth();
+        if (!ok) {
+          showToast(refererHost
+            ? `⚡ Stream ready — referer: ${refererHost}`
+            : `⚡ Media stream detected — ready to download!`);
+          return;
+        }
+      }
+
+      let infoUrl = `${API_BASE}/info?url=${encodeURIComponent(url)}`;
+      if (currentPageReferer && currentPageReferer.startsWith("http")) {
+        infoUrl += `&referer=${encodeURIComponent(currentPageReferer)}`;
+      }
+
+      const res = await fetch(infoUrl, { signal: AbortSignal.timeout(20000) });
+      if (res.ok) {
+        const data = await res.json();
+        scannedMediaData = data;
+        renderPreview(data);
+        if (previewSource) {
+          previewSource.textContent = defaultBadge;
+          previewSource.className   = "badge badge-success";
+        }
+        if (btnStartDownload) {
+          btnStartDownload.innerHTML = `<span>${escapeHtml(defaultBtnLabel)}</span>`;
+        }
+        showToast(`⚡ Details loaded: ${(data.title || defaultTitle).slice(0, 25)}…`);
+      } else {
+        // /info failed (e.g. token CDN / live stream) — keep generic stream card, still usable
+        previewTitle.textContent    = `${defaultTitle} (Direct)`;
+        previewDuration.textContent = refererHost ? `🌐 ${refererHost}` : "Direct Stream";
+        showToast(refererHost
+          ? `⚡ Stream ready — referer: ${refererHost}`
+          : `⚡ Media stream detected — ready to download!`);
+      }
+    } catch (_) {
+      // Network / timeout — keep generic stream card
+      previewTitle.textContent    = `${defaultTitle} (Direct)`;
+      previewDuration.textContent = refererHost ? `🌐 ${refererHost}` : "Direct Stream";
+      showToast(refererHost
+        ? `⚡ Stream ready — referer: ${refererHost}`
+        : `⚡ Media stream detected — ready to download!`);
+    } finally {
+      scanSpinner.classList.add("hidden");
+      scanBtnText.textContent = "🔍 Scan Media";
+      btnScanMedia.disabled   = false;
+    }
     return;
   }
   // ──────────────────────────────────────────────────────────────────────────
 
   // Restore download button text for normal URLs
   if (btnStartDownload) {
-    btnStartDownload.innerHTML = `<span>🚀 Start Accelerated Download</span>`;
+    btnStartDownload.innerHTML = `<span>🚀 Start Download</span>`;
   }
   if (previewSource) {
     previewSource.textContent = "Detected";
@@ -1273,7 +1503,7 @@ async function tryFallbackToHLSStreams(scannedUrl) {
   if (!chrome || !chrome.tabs || !chrome.storage) return false;
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const tab = await queryActiveTab();
     if (!tab || !tab.id) return false;
 
     const tabKey = `streams_tab_${tab.id}`;
@@ -1340,11 +1570,24 @@ async function startDownload() {
     }
   }
 
+  const matchedRule = findMatchingSiteRule(url);
+  const effectiveFormat = mainMediaSettingsCustomized
+    ? formatSelect.value
+    : (matchedRule?.format || settingFormat?.value || formatSelect.value);
+  const effectiveQuality = mainMediaSettingsCustomized
+    ? qualitySelect.value
+    : (matchedRule?.quality || settingQuality?.value || qualitySelect.value);
+  const effectiveConnections = mainMediaSettingsCustomized
+    ? parseInt(connectionsSlider.value, 10)
+    : (matchedRule?.connections || parseInt(settingConnections?.value, 10) || parseInt(connectionsSlider.value, 10));
+  const effectiveUseAria2 = matchedRule?.aria2_enabled === true;
+
   const payload = {
     url: url,
-    format: formatSelect.value,
-    quality: qualitySelect.value,
-    connections: parseInt(connectionsSlider.value, 10),
+    format: effectiveFormat,
+    quality: effectiveQuality,
+    connections: effectiveConnections,
+    use_aria2: effectiveUseAria2,
     title: scannedMediaData ? scannedMediaData.title : "",
     thumbnail_url: scannedMediaData ? scannedMediaData.thumbnail : "",
     // Pass the page referer so yt-dlp can set --referer for restricted sites
@@ -1387,7 +1630,7 @@ async function startDownload() {
     showToast(`Network error: ${err.message}`);
   } finally {
     btnStartDownload.disabled = false;
-    btnStartDownload.innerHTML = `<span>🚀 Start Accelerated Download</span>`;
+    btnStartDownload.innerHTML = `<span>🚀 Start Download</span>`;
   }
 }
 
@@ -1428,8 +1671,10 @@ async function restoreActiveQueue() {
 }
 
 function listenToProgressStream(taskId, fallbackTitle = "Media Download") {
-  if (activeEventSource) {
-    activeEventSource.close();
+  // Close any existing SSE for this specific task (re-attach guard)
+  if (eventSourceMap.has(taskId)) {
+    eventSourceMap.get(taskId).close();
+    eventSourceMap.delete(taskId);
   }
 
   emptyQueue.classList.add("hidden");
@@ -1501,9 +1746,11 @@ function listenToProgressStream(taskId, fallbackTitle = "Media Download") {
   const percentEl = document.getElementById(`percent-${taskId}`);
   const etaEl = document.getElementById(`eta-${taskId}`);
 
-  activeEventSource = new EventSource(`${API_BASE}/progress-stream/${taskId}`);
+  const es = new EventSource(`${API_BASE}/progress-stream/${taskId}`);
+  eventSourceMap.set(taskId, es);
+  activeEventSource = es; // keep backward-compat reference for single-task restore
 
-  activeEventSource.onmessage = (event) => {
+  es.onmessage = (event) => {
     try {
       const data = JSON.parse(event.data);
       const status = data.status || "downloading";
@@ -1540,42 +1787,56 @@ function listenToProgressStream(taskId, fallbackTitle = "Media Download") {
         if (speedEl) speedEl.textContent = "Done";
         if (sizeEl) sizeEl.textContent = data.size || "Saved";
         if (etaEl) etaEl.textContent = "00:00";
-        activeEventSource.close();
+        es.close();
+        eventSourceMap.delete(taskId);
+        if (activeEventSource === es) activeEventSource = null;
         clearActiveTaskStorage();
         showToast("✅ Download completed successfully!");
         // Remove the queue card after a short delay so user can see the completed status
         setTimeout(() => {
-          const cardEl = document.getElementById(`task-card-${taskId}`);
-          if (cardEl) {
-            cardEl.style.transition = "opacity 0.5s ease, transform 0.5s ease";
-            cardEl.style.opacity = "0";
-            cardEl.style.transform = "translateY(-8px)";
-            setTimeout(() => {
-              cardEl.remove();
-              // Show empty queue placeholder if no more cards
-              if (queueList.querySelectorAll(".queue-card").length === 0) {
-                emptyQueue.classList.remove("hidden");
-                queueBadge.classList.add("hidden");
-              }
-            }, 500);
-          }
+          removeQueueCard(taskId);
         }, 3000);
       } else if (status === "failed" || status === "cancelled") {
         if (statusBadge) {
           statusBadge.className = `badge-status ${status}`;
           statusBadge.textContent = status === "failed" ? "❌ Failed" : "⏸ Cancelled";
         }
-        activeEventSource.close();
+        es.close();
+        eventSourceMap.delete(taskId);
+        if (activeEventSource === es) activeEventSource = null;
         clearActiveTaskStorage();
+        if (status === "cancelled") removeQueueCard(taskId);
       }
     } catch (e) {
       console.error("Error parsing progress stream:", e);
     }
   };
 
-  activeEventSource.onerror = () => {
-    if (activeEventSource) activeEventSource.close();
+  es.onerror = () => {
+    es.close();
+    eventSourceMap.delete(taskId);
+    if (activeEventSource === es) activeEventSource = null;
   };
+}
+
+function removeQueueCard(taskId) {
+  const cardEl = document.getElementById(`task-card-${taskId}`);
+  if (!cardEl || cardEl.dataset.removing === "true") return;
+
+  cardEl.dataset.removing = "true";
+  cardEl.style.transition = "opacity 0.5s ease, transform 0.5s ease";
+  cardEl.style.opacity = "0";
+  cardEl.style.transform = "translateY(-8px)";
+  setTimeout(() => {
+    cardEl.remove();
+    const remainingCards = queueList.querySelectorAll(".queue-card").length;
+    if (remainingCards === 0) {
+      emptyQueue.classList.remove("hidden");
+      queueBadge.classList.add("hidden");
+    } else {
+      queueBadge.textContent = String(remainingCards);
+    }
+  }, 500);
 }
 
 async function cancelTask(taskId) {
@@ -1588,7 +1849,10 @@ async function cancelTask(taskId) {
         statusBadge.className = "badge-status cancelled";
         statusBadge.textContent = "⏸ Cancelled";
       }
-      if (activeEventSource) activeEventSource.close();
+      removeQueueCard(taskId);
+      const cancelEs = eventSourceMap.get(taskId);
+      if (cancelEs) { cancelEs.close(); eventSourceMap.delete(taskId); }
+      if (activeEventSource && !eventSourceMap.size) activeEventSource = null;
       clearActiveTaskStorage();
     }
   } catch (err) {
@@ -1694,6 +1958,8 @@ function renderHistoryItems(items, total, page, limit) {
   document.querySelectorAll(".btn-redownload").forEach((btn) => {
     btn.addEventListener("click", () => {
       mediaUrlInput.value = btn.getAttribute("data-url");
+      mainMediaSettingsCustomized = false;
+      applyMatchingSiteRule(btn.getAttribute("data-url"));
       formatSelect.value = btn.getAttribute("data-format") || "mp4";
       qualitySelect.value = btn.getAttribute("data-quality") || "best";
       switchTab("tab-media");
@@ -1749,6 +2015,118 @@ async function clearAllHistory() {
   }
 }
 
+function findMatchingSiteRule(rawUrl) {
+  if (!rawUrl || !Array.isArray(siteRules)) return null;
+  let urlObj = null;
+  try { urlObj = new URL(rawUrl); } catch (_) {}
+  const lowerUrl = String(rawUrl).toLowerCase();
+  return siteRules.find((rule) => {
+    if (!rule || typeof rule !== "object") return false;
+    const match = String(rule.match || "").trim().toLowerCase();
+    if (!match) return false;
+    if (lowerUrl.includes(match)) return true;
+    if (urlObj) {
+      const host = urlObj.hostname.toLowerCase();
+      const target = match.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+      if (host === target || host.endsWith(`.${target}`)) return true;
+    }
+    return false;
+  }) || null;
+}
+
+function applyMatchingSiteRule(rawUrl) {
+  const rule = findMatchingSiteRule(rawUrl) || findMatchingSiteRule(currentPageReferer);
+  if (!rule) return;
+  if (rule.format && formatSelect) formatSelect.value = rule.format;
+  if (rule.quality && qualitySelect) qualitySelect.value = rule.quality;
+  if (rule.connections && connectionsSlider) {
+    connectionsSlider.value = String(rule.connections);
+    if (speedBadge) speedBadge.textContent = `⚡ ${rule.connections}x Connections`;
+  }
+}
+
+function openSiteRuleEditor(rule = null) {
+  if (!siteRuleEditor) return;
+  editingSiteRuleId = rule ? rule.id : null;
+  if (siteRuleId) siteRuleId.value = rule ? String(rule.id) : "";
+  if (siteRuleName) siteRuleName.value = rule?.name || "";
+  if (siteRuleMatch) siteRuleMatch.value = rule?.match || "";
+  if (siteRuleFormat) siteRuleFormat.value = rule?.format || "mp4";
+  if (siteRuleQuality) siteRuleQuality.value = rule?.quality || "best";
+  if (siteRuleConnections) siteRuleConnections.value = String(rule?.connections || 16);
+  if (siteRuleFormat) siteRuleFormat.value = rule?.format || "";
+  if (siteRuleQuality) siteRuleQuality.value = rule?.quality || "";
+  if (siteRuleConnections) siteRuleConnections.value = String(rule?.connections || 16);
+  if (siteRuleConnectionsDefault) siteRuleConnectionsDefault.checked = rule ? rule.connections == null : true;
+  if (siteRuleAria2) siteRuleAria2.checked = rule?.aria2_enabled === true;
+  if (siteRuleAria2Default) siteRuleAria2Default.checked = rule ? rule.aria2_enabled == null : true;
+  if (siteRuleHls) siteRuleHls.checked = rule?.hls_enabled === true;
+  if (siteRuleHlsDefault) siteRuleHlsDefault.checked = rule ? rule.hls_enabled == null : true;
+  if (siteRuleAria2) siteRuleAria2.disabled = siteRuleAria2Default ? siteRuleAria2Default.checked : false;
+  if (siteRuleHls) siteRuleHls.disabled = siteRuleHlsDefault ? siteRuleHlsDefault.checked : false;
+  if (siteRuleConnections) {
+    const useDefaultConnections = siteRuleConnectionsDefault ? siteRuleConnectionsDefault.checked : true;
+    const useAriaOverride = siteRuleAria2Default ? !siteRuleAria2Default.checked : true;
+    siteRuleConnections.disabled = useDefaultConnections || !useAriaOverride || (siteRuleAria2 ? !siteRuleAria2.checked : false);
+  }
+  siteRuleEditor.classList.remove("hidden");
+  if (siteRuleMatch) siteRuleMatch.focus();
+}
+
+function closeSiteRuleEditor() {
+  editingSiteRuleId = null;
+  if (siteRuleEditor) siteRuleEditor.classList.add("hidden");
+}
+
+async function saveSiteRule() {
+  const match = siteRuleMatch ? siteRuleMatch.value.trim() : "";
+  if (!match) { highlightEmptyInput(siteRuleMatch, "Enter a domain or URL"); return; }
+  const rule = {
+    id: editingSiteRuleId || `rule-${Date.now()}`,
+    name: siteRuleName ? siteRuleName.value.trim() : "",
+    match,
+    format: siteRuleFormat ? siteRuleFormat.value || null : null,
+    quality: siteRuleQuality ? siteRuleQuality.value || null : null,
+    connections: siteRuleConnectionsDefault?.checked
+      ? null
+      : Math.max(1, Math.min(16, parseInt(siteRuleConnections?.value, 10) || 16)),
+    aria2_enabled: siteRuleAria2Default?.checked ? null : (siteRuleAria2?.checked ?? null),
+    hls_enabled: siteRuleHlsDefault?.checked ? null : (siteRuleHls?.checked ?? null),
+  };
+  const existingIndex = siteRules.findIndex((item) => item.id === rule.id);
+  if (existingIndex >= 0) siteRules[existingIndex] = rule;
+  else siteRules.push(rule);
+  renderSiteRules();
+  closeSiteRuleEditor();
+  await saveSettings();
+  showToast("🌐 Site rule saved");
+}
+
+function renderSiteRules() {
+  if (!siteRulesList) return;
+  if (!siteRules.length) {
+    setHtml(siteRulesList, `<div class="empty-state"><p>No site rules yet.</p></div>`);
+    return;
+  }
+  siteRulesList.innerHTML = "";
+  siteRules.forEach((rule) => {
+    const card = document.createElement("div");
+    card.className = "site-rule-card";
+    setHtml(card, `
+      <div><strong>${escapeHtml(rule.name || rule.match)}</strong><small>${escapeHtml(rule.match)}</small><br>
+      <span>${rule.format ? escapeHtml(rule.format) : "default format"} • ${rule.quality ? escapeHtml(rule.quality) : "default quality"} • ${rule.connections == null ? "default connections" : `${rule.connections}x`} • ${rule.aria2_enabled == null ? "aria2 default (off)" : (rule.aria2_enabled ? "aria2 on" : "aria2 off")} • ${rule.hls_enabled == null ? "HLS default" : `HLS ${rule.hls_enabled ? "on" : "off"}`}</span></div>
+      <div class="site-rule-card-actions"><button type="button" class="btn-edit-rule">✏️</button><button type="button" class="btn-delete-rule">🗑</button></div>
+    `);
+    card.querySelector(".btn-edit-rule").addEventListener("click", () => openSiteRuleEditor(rule));
+    card.querySelector(".btn-delete-rule").addEventListener("click", async () => {
+      siteRules = siteRules.filter((item) => item.id !== rule.id);
+      renderSiteRules();
+      await saveSettings();
+    });
+    siteRulesList.appendChild(card);
+  });
+}
+
 // ============================================================
 // 6. SETTINGS TAB & PERSISTENCE
 // ============================================================
@@ -1770,11 +2148,29 @@ async function loadAndApplySettings() {
   }
 
   if (!settings && chrome && chrome.storage && chrome.storage.local) {
-    const stored = await chrome.storage.local.get(["userSettings"]);
+    const stored = await getLocalStorage(["userSettings"]);
     if (stored.userSettings) settings = stored.userSettings;
   }
 
   if (settings) {
+    if (Array.isArray(settings.site_rules)) {
+      siteRules = settings.site_rules;
+      renderSiteRules();
+    }
+    if (settingServerPort && settings.server_port) {
+      settingServerPort.value = String(settings.server_port);
+    }
+    if (settingOverlayEnabled) settingOverlayEnabled.checked = settings.overlay_badge_enabled !== false;
+    if (settingOverlayStyle) settingOverlayStyle.value = settings.overlay_badge_style || "full";
+    if (settingHlsEnabled) settingHlsEnabled.checked = settings.hls_detection_enabled !== false;
+    if (settingOverlayOpacity) {
+      const opacity = Math.max(20, Math.min(100, Number(settings.overlay_badge_opacity) || 90));
+      settingOverlayOpacity.value = String(opacity);
+      if (settingOverlayOpacityText) settingOverlayOpacityText.textContent = `${opacity}%`;
+    }
+    if (settingServerPort && settings.server_port) {
+      settingServerPort.value = String(settings.server_port);
+    }
     if (settingConcurrent && settings.max_concurrent_downloads) {
       settingConcurrent.value = String(settings.max_concurrent_downloads);
     }
@@ -1816,6 +2212,12 @@ async function saveSettings() {
     default_format: settingFormat.value,
     default_quality: settingQuality.value,
     download_dir: settingDownloadDir ? settingDownloadDir.value.trim() : "",
+    server_port: settingServerPort ? parseInt(settingServerPort.value, 10) || 5000 : 5000,
+    overlay_badge_enabled: settingOverlayEnabled ? settingOverlayEnabled.checked : true,
+    overlay_badge_opacity: settingOverlayOpacity ? parseInt(settingOverlayOpacity.value, 10) || 90 : 90,
+    overlay_badge_style: settingOverlayStyle ? settingOverlayStyle.value : "full",
+    hls_detection_enabled: settingHlsEnabled ? settingHlsEnabled.checked : true,
+    site_rules: siteRules,
   };
 
   connectionsSlider.value = String(payload.default_connections);

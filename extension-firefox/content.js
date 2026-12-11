@@ -4,6 +4,60 @@
 
   const processedElements = new WeakSet();
   let contextValid = true;   // tracks if extension context is still alive
+  let overlaySettings = {
+    enabled: true,
+    opacity: 90,
+    style: "full",
+    mode: "direct",
+    hlsEnabled: true,
+    siteRules: [],
+  };
+
+  function isSiteRuleHlsDisabled() {
+    return overlaySettings.siteRules.some((rule) => {
+      if (rule.hls_enabled !== false) return false;
+      const match = String(rule.match || "").trim().toLowerCase();
+      if (!match) return false;
+      if (window.location.href.toLowerCase().includes(match)) return true;
+      const host = window.location.hostname.toLowerCase();
+      const target = match.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+      return host === target || host.endsWith(`.${target}`);
+    });
+  }
+
+  function applyBadgeSettings(settings) {
+    if (!settings) return;
+    overlaySettings = {
+      enabled: settings.overlay_badge_enabled !== false,
+      opacity: Math.max(20, Math.min(100, Number(settings.overlay_badge_opacity) || 90)),
+      style: settings.overlay_badge_style === "compact" ? "compact" : "full",
+      mode: settings.overlay_badge_mode === "all" ? "all" : "direct",
+      hlsEnabled: settings.hls_detection_enabled !== false,
+      siteRules: Array.isArray(settings.site_rules) ? settings.site_rules : [],
+    };
+
+    document.querySelectorAll(".smd-overlay-badge").forEach((badge) => badge.remove());
+
+    if (overlaySettings.enabled) {
+      document.querySelectorAll("video").forEach((video) => processedElements.delete(video));
+      requestAnimationFrame(() => scanMediaElements());
+    }
+  }
+
+  try {
+    chrome.storage.local.get(["userSettings"], (result) => {
+      if (chrome.runtime.lastError) return;
+      applyBadgeSettings(result.userSettings);
+    });
+
+    if (chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "local" && changes.userSettings) {
+          applyBadgeSettings(changes.userSettings.newValue);
+        }
+      });
+    }
+  } catch (_) {}
 
   // Helper: safely check if extension context is still valid
   function isExtensionAlive() {
@@ -49,7 +103,19 @@
     }
 
     let mediaUrl    = mediaEl.currentSrc || mediaEl.src || "";
-    const isBlobUrl = !mediaUrl || mediaUrl.startsWith("blob:") || mediaUrl.startsWith("data:");
+    let isBlobUrl   = !mediaUrl || mediaUrl.startsWith("blob:") || mediaUrl.startsWith("data:");
+
+    if (isBlobUrl) {
+      // Check if child <source> elements have real stream URLs
+      const sources = mediaEl.querySelectorAll("source");
+      for (const s of sources) {
+        if (s.src && !s.src.startsWith("blob:") && !s.src.startsWith("data:")) {
+          mediaUrl = s.src;
+          isBlobUrl = false;
+          break;
+        }
+      }
+    }
 
     // If the video is served via HLS/MSE (blob: URL), the real stream URL is
     // NOT in the <video> element. background.js intercepts the .ts/.m3u8 network
@@ -61,47 +127,36 @@
     }
     const pageTitle = document.title || "Web Video";
 
-    // Store detected media in chrome storage for the popup to read
-    try {
-      chrome.storage.local.set(
-        {
-          detectedMedia: {
-            url:       mediaUrl,
-            pageUrl:   window.location.href,
-            title:     pageTitle,
-            timestamp: Date.now(),
-            isHLSPage: isBlobUrl,   // ← popup uses this to skip /info scan
-          },
-        },
-        () => {
-          // Check for runtime errors after callback
-          if (chrome.runtime.lastError) {
-            showToast("⚠️ Extension error — try refreshing the page.", false);
-            return;
-          }
+    const detectedMedia = {
+      url:       mediaUrl,
+      pageUrl:   window.location.href,
+      title:     pageTitle,
+      timestamp: Date.now(),
+      isHLSPage: isBlobUrl,
+    };
 
-          // Automatically trigger the extension popup to open via background worker
-          try {
-            chrome.runtime.sendMessage({ action: "open_popup" }, (response) => {
-              if (chrome.runtime.lastError || (response && !response.success)) {
-                // If browser restrictions prevented automatic popup, notify user
-                showToast(`⚡ Link captured (${pageTitle.slice(0, 25)}...)! Click extension icon.`);
-              } else {
-                showToast(`⚡ Opening STU Downloader...`);
-              }
-            });
-          } catch (_) {
-            showToast(`⚡ Link captured (${pageTitle.slice(0, 25)}...)! Click extension icon.`);
-          }
+    // Send the media data with the popup request so the background script can
+    // persist it before opening the browser-action popup.
+    try {
+      chrome.runtime.sendMessage({ action: "open_popup", detectedMedia }, (response) => {
+        const error = chrome.runtime.lastError?.message ||
+          (response && !response.success ? response.error : "");
+        if (error) {
+          console.warn("STU Downloader: Could not open Firefox popup:", error);
+          showToast(`⚠️ Could not open downloader popup: ${error}`, false);
+        } else if (response && response.success) {
+          showToast("⚡ Opening STU Downloader...");
+        } else {
+          showToast(`⚡ Link captured (${pageTitle.slice(0, 25)}...)! Click extension icon.`);
         }
-      );
+      });
     } catch (err) {
       if (err.message && err.message.includes("Extension context invalidated")) {
         contextValid = false;
         showToast("⚠️ Extension reloaded — please refresh this page!", false);
       } else {
-        // Fallback: copy URL to clipboard so user doesn't lose it
-        showToast(`📋 Open extension & paste: ${mediaUrl.slice(0, 35)}...`);
+        console.error("STU Downloader: Could not send detected media:", err);
+        showToast(`📋 Open extension & paste: ${mediaUrl.slice(0, 35)}...`, false);
       }
     }
   }
@@ -109,6 +164,18 @@
   function attachBadge(video) {
     if (processedElements.has(video)) return;
     processedElements.add(video);
+    if (!overlaySettings.enabled) return;
+
+    let directUrl = video.currentSrc || video.src || "";
+    if (!directUrl) {
+      const source = Array.from(video.querySelectorAll("source"))
+        .find((item) => item.src && /^https?:\/\//i.test(item.src));
+      directUrl = source ? source.src : "";
+    }
+    const isDirect = /^https?:\/\//i.test(directUrl) && !/\.m3u8(?:\?|$)/i.test(directUrl);
+    const hlsAllowed = overlaySettings.hlsEnabled &&
+      !isSiteRuleHlsDisabled();
+    if (!isDirect && !hlsAllowed) return;
 
     // Skip tiny videos / thumbnails / ads (< 120px)
     const rect = video.getBoundingClientRect();
@@ -128,7 +195,11 @@
     // Create badge
     const badge = document.createElement("div");
     badge.className = "smd-overlay-badge";
-    badge.innerHTML = `<span class="smd-icon">⚡</span><span>Download</span>`;
+    if (overlaySettings.style === "compact") badge.classList.add("smd-compact");
+    badge.style.setProperty("opacity", String(overlaySettings.opacity / 100), "important");
+    badge.innerHTML = overlaySettings.style === "compact"
+      ? `<span class="smd-icon">↓</span>`
+      : `<span class="smd-icon">⚡</span><span>Download</span>`;
     badge.title = "Download with STU Media Downloader";
 
     badge.addEventListener("click", (e) => handleBadgeClick(video, e));

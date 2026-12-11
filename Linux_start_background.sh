@@ -19,14 +19,23 @@ fi
 if command -v lsof >/dev/null 2>&1; then
     RUNNING_PID=$(lsof -Pi :5000 -sTCP:LISTEN -t)
     if [ -n "$RUNNING_PID" ]; then
-        echo "⚡ STU Media Downloader is already running on port 5000 (PID: $RUNNING_PID)."
-        echo "$RUNNING_PID" > "$PID_FILE"
-        exit 0
+        if curl -fsS --max-time 2 http://127.0.0.1:5000/health 2>/dev/null | grep -q '"status":"ok"' && \
+           curl -fsS --max-time 2 http://127.0.0.1:5000/app-version 2>/dev/null | grep -q 'STU Media Downloader'; then
+            echo "⚡ STU Media Downloader is already running on port 5000 (PID: $RUNNING_PID)."
+            echo "$RUNNING_PID" > "$PID_FILE"
+            exit 0
+        fi
+        echo "⚠️ Port 5000 is occupied by another service. STU will use the next available port."
     fi
 fi
 
-# Ensure virtual environment exists
-if [ ! -d "backend/venv" ]; then
+# Ensure the virtual environment is usable. Virtual environments are not
+# portable between machines, so recreate one whose interpreter cannot run here.
+VENV_PYTHON="backend/venv/bin/python"
+if [ ! -x "$VENV_PYTHON" ] || ! "$VENV_PYTHON" -c "import sys" >/dev/null 2>&1; then
+    if [ -e "backend/venv" ]; then
+        rm -rf "backend/venv"
+    fi
     echo "📦 Initializing virtual environment..."
     python3 -m venv backend/venv
     ./backend/venv/bin/pip install --upgrade pip

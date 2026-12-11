@@ -14,10 +14,14 @@
         <div class="logo-icon">⚡</div>
         <div class="brand-text">
           <h1>STU Media Downloader</h1>
-          <span class="version">v1.2.1</span>
+          <span class="version">v1.2.3</span>
         </div>
       </div>
       <div class="header-right">
+        <div class="status-indicator" title="Backend connection status">
+          <span class="status-dot offline" id="statusDot"></span>
+          <span class="status-text" id="statusText">Checking...</span>
+        </div>
         <button type="button" class="btn-icon-header" id="btnOpenInTab" title="Open STU Downloader in dedicated browser tab">⤢</button>
         <button type="button" class="btn-icon-header" id="btnToggleSettings" title="Settings">⚙️</button>
       </div>
@@ -52,6 +56,7 @@
       <div class="settings-overlay-header">
         <div class="settings-subtabs">
           <button type="button" class="subtab-btn active" data-subtab="subtab-settings">⚙️ Settings</button>
+          <button type="button" class="subtab-btn" data-subtab="subtab-site-rules">🌐 Site Rules</button>
           <button type="button" class="subtab-btn" data-subtab="subtab-about">ℹ️ About &amp; Open Source</button>
         </div>
         <button type="button" class="btn-settings-close" id="btnCloseSettings" title="Close Settings">✕</button>
@@ -111,6 +116,44 @@
             </div>
             <div class="settings-item">
               <div class="settings-label">
+                <strong>Video Download Badge</strong>
+                <small>Show the download icon over detected videos</small>
+              </div>
+              <label class="settings-toggle" title="Enable or disable the on-page download badge">
+                <input type="checkbox" id="settingOverlayEnabled" checked>
+                <span class="settings-toggle-track"></span>
+              </label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-label">
+                <strong>Badge Style</strong>
+                <small>Choose badge size and text</small>
+              </div>
+              <select id="settingOverlayStyle" class="settings-select" title="On-page badge style">
+                <option value="full" selected>Icon + Text</option>
+                <option value="compact">Icon Only</option>
+              </select>
+            </div>
+            <div class="settings-item">
+              <div class="settings-label">
+                <strong>HLS / VID Detection</strong>
+                <small>Detect HLS and video stream links</small>
+              </div>
+              <label class="settings-toggle" title="Enable or disable HLS and video stream detection">
+                <input type="checkbox" id="settingHlsEnabled" checked>
+                <span class="settings-toggle-track"></span>
+              </label>
+            </div>
+            <div class="settings-item">
+              <div class="settings-label">
+                <strong>Badge Opacity</strong>
+                <small id="settingOverlayOpacityText">90%</small>
+              </div>
+              <input type="range" id="settingOverlayOpacity" class="settings-range" min="20" max="100" value="90" step="5"
+                title="On-page badge opacity" aria-label="On-page badge opacity">
+            </div>
+            <div class="settings-item">
+              <div class="settings-label">
                 <strong>Downloads Location</strong>
                 <small id="settingDownloadDirText" class="settings-path-text">Loading path...</small>
               </div>
@@ -155,6 +198,14 @@
             </div>
             <div class="settings-item">
               <div class="settings-label">
+                <strong>Backend Server Port</strong>
+                <small>Applied after restarting the backend</small>
+              </div>
+              <input type="number" id="settingServerPort" class="settings-select" min="1024" max="65535"
+                value="5000" title="Preferred backend port" aria-label="Preferred backend port">
+            </div>
+            <div class="settings-item">
+              <div class="settings-label">
                 <strong>Server Control</strong>
                 <small id="settingServerStatus">Running in background</small>
               </div>
@@ -168,6 +219,59 @@
           </button>
         </div>
 
+        <!-- SUBTAB: DOMAIN / URL DOWNLOAD RULES -->
+        <div class="subtab-pane hidden" id="subtab-site-rules">
+          <div class="site-rules-toolbar">
+            <div>
+              <strong>Site Download Rules</strong>
+              <small>Domain or URL rules override default settings</small>
+            </div>
+            <button type="button" class="btn-secondary" id="btnAddSiteRule">＋ Add Rule</button>
+          </div>
+          <div class="site-rule-editor hidden" id="siteRuleEditor">
+            <input type="hidden" id="siteRuleId" value="">
+            <div class="site-rule-editor-grid">
+              <label>Rule Name
+                <input type="text" id="siteRuleName" class="settings-input" placeholder="Site name">
+              </label>
+              <label>Domain or URL
+                <input type="text" id="siteRuleMatch" class="settings-input" placeholder="example.com">
+              </label>
+              <label>Format
+                <select id="siteRuleFormat" class="settings-select">
+                  <option value="">Use Default</option>
+                  <option value="mp4">MP4</option><option value="mkv">MKV</option>
+                  <option value="webm">WebM</option><option value="mp3">MP3</option>
+                  <option value="m4a">M4A</option><option value="wav">WAV</option>
+                </select>
+              </label>
+              <label>Quality
+                <select id="siteRuleQuality" class="settings-select">
+                  <option value="">Use Default</option>
+                  <option value="best">Best Available</option><option value="1080p">1080p</option>
+                  <option value="720p">720p</option><option value="480p">480p</option><option value="360p">360p</option>
+                </select>
+              </label>
+              <label>Connections
+                <input type="number" id="siteRuleConnections" class="settings-input" min="1" max="16" value="16">
+                <label class="site-rule-check">
+                  <input type="checkbox" id="siteRuleConnectionsDefault" checked>
+                  Use Default
+                </label>
+              </label>
+              <label class="site-rule-check"><input type="checkbox" id="siteRuleAria2" checked> Use aria2c</label>
+              <label class="site-rule-check"><input type="checkbox" id="siteRuleAria2Default" checked> Use Default aria2c (off)</label>
+              <label class="site-rule-check"><input type="checkbox" id="siteRuleHls" checked> Allow HLS / VID</label>
+              <label class="site-rule-check"><input type="checkbox" id="siteRuleHlsDefault" checked> Use Default HLS / VID</label>
+            </div>
+            <div class="site-rule-editor-actions">
+              <button type="button" class="btn-secondary" id="btnCancelSiteRule">Cancel</button>
+              <button type="button" class="btn-primary" id="btnSaveSiteRule">Save Rule</button>
+            </div>
+          </div>
+          <div class="site-rules-list" id="siteRulesList"></div>
+        </div>
+
         <!-- SUBTAB 2: ABOUT & OPEN SOURCE CREDITS -->
         <div class="subtab-pane hidden" id="subtab-about">
           <div class="about-card">
@@ -175,7 +279,7 @@
               <div class="logo-icon">⚡</div>
               <div class="about-header-text">
                 <h3>STU Media Downloader</h3>
-                <span class="version">v1.2.1 • Open Source Powered</span>
+                <span class="version">v1.2.3 • Open Source Powered</span>
               </div>
             </div>
 
@@ -265,7 +369,7 @@
         <div class="detected-streams-panel hidden" id="detectedStreamsPanel">
           <div class="detected-streams-header">
             <span class="detected-live-dot"></span>
-            <span class="detected-streams-title">Detected HLS Streams</span>
+            <span class="detected-streams-title">Detected Streams (HLS / Media)</span>
             <button class="btn-clear-streams" id="btnClearStreams" title="Clear detected streams">✕</button>
           </div>
           <div class="detected-streams-list" id="detectedStreamsList">
@@ -314,24 +418,31 @@
             </div>
           </div>
 
-          <!-- Speed Booster Slider -->
-          <div class="form-group speed-booster-group">
-            <div class="speed-header">
-              <label for="connectionsSlider">Multi-Connection Accelerator</label>
-              <span class="speed-badge" id="speedBadge">⚡ 16x Connections</span>
+          <details class="advanced-options">
+            <summary>
+              <span>More options</span>
+              <span class="advanced-options-hint">Connection speed</span>
+            </summary>
+            <div class="advanced-options-content">
+              <div class="form-group speed-booster-group">
+                <div class="speed-header">
+                  <label for="connectionsSlider">Multi-Connection Accelerator</label>
+                  <span class="speed-badge" id="speedBadge">⚡ 16x Connections</span>
+                </div>
+                <input type="range" id="connectionsSlider" min="1" max="16" value="16" step="1">
+                <div class="speed-labels">
+                  <span>1x (Normal)</span>
+                  <span>8x</span>
+                  <span>16x (Max Turbo)</span>
+                </div>
+              </div>
             </div>
-            <input type="range" id="connectionsSlider" min="1" max="16" value="16" step="1">
-            <div class="speed-labels">
-              <span>1x (Normal)</span>
-              <span>8x</span>
-              <span>16x (Max Turbo)</span>
-            </div>
-          </div>
+          </details>
         </div>
 
         <!-- Start Download Button -->
         <button class="btn-primary btn-large" id="btnStartDownload">
-          <span>🚀 Start Accelerated Download</span>
+          <span>🚀 Start Download</span>
         </button>
       </section>
 
@@ -421,42 +532,46 @@
             </div>
           </div>
 
-          <!-- Optional custom filename -->
-          <div class="torrent-custom-name-wrap">
-            <input
-              type="text"
-              id="torrentCustomName"
-              class="url-input"
-              placeholder="Custom output filename (optional)"
-              autocomplete="off"
-            />
-          </div>
+          <details class="advanced-options torrent-advanced">
+            <summary>
+              <span>More options</span>
+              <span class="advanced-options-hint">Filename and link types</span>
+            </summary>
+            <div class="advanced-options-content torrent-advanced-content">
+              <div class="torrent-custom-name-wrap">
+                <input
+                  type="text"
+                  id="torrentCustomName"
+                  class="url-input"
+                  placeholder="Custom output filename (optional)"
+                  autocomplete="off"
+                />
+              </div>
 
-          <!-- Start button -->
+              <div class="torrent-note">
+                <span>⚡ High-speed BitTorrent, FTP &amp; Multi-threaded Direct Downloader</span>
+              </div>
+
+              <div class="torrent-legend">
+                <div class="torrent-legend-item">
+                  <span class="badge badge-success">🧲 Torrent</span>
+                  <span>magnet:?xt= links or .torrent files</span>
+                </div>
+                <div class="torrent-legend-item">
+                  <span class="badge badge-info">📡 FTP</span>
+                  <span>ftp:// or sftp:// server paths</span>
+                </div>
+                <div class="torrent-legend-item">
+                  <span class="badge badge-warn">🔗 Direct</span>
+                  <span>https:// direct file links (multi-connection acceleration)</span>
+                </div>
+              </div>
+            </div>
+          </details>
+
           <button type="button" class="btn-primary" id="btnTorrentDownload">
             <span id="torrentBtnText">🧲 Start Download</span>
           </button>
-
-          <!-- Info note -->
-          <div class="torrent-note">
-            <span>⚡ High-speed BitTorrent, FTP &amp; Multi-threaded Direct Downloader</span>
-          </div>
-
-          <!-- Supported formats legend -->
-          <div class="torrent-legend">
-            <div class="torrent-legend-item">
-              <span class="badge badge-success">🧲 Torrent</span>
-              <span>magnet:?xt= links or .torrent files</span>
-            </div>
-            <div class="torrent-legend-item">
-              <span class="badge badge-info">📡 FTP</span>
-              <span>ftp:// or sftp:// server paths</span>
-            </div>
-            <div class="torrent-legend-item">
-              <span class="badge badge-warn">🔗 Direct</span>
-              <span>https:// direct file links (multi-connection acceleration)</span>
-            </div>
-          </div>
 
         </div>
       </section>

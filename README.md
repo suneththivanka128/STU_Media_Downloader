@@ -22,6 +22,28 @@ A high-performance, cross-platform media downloader combining a robust Python Fl
 - 📂 **Native Folder Picker & File Explorer:** One-click OS folder selection and file manager opening.
 - 🦊 **Firefox Support:** Separate `extension-firefox/` folder with Manifest V2 for Firefox 109+.
 
+## 🏗️ Architecture & Data Handling
+
+The browser extension is the user interface; downloads are processed by a local Flask backend:
+
+```text
+Browser extension
+  ├─ Popup: scan, download, queue, history, and settings
+  ├─ Content script: detect HTML5 video and show the download badge
+  └─ Background: capture eligible HLS/DASH network streams
+          │ HTTP API + Server-Sent Events
+          ▼
+Local Flask backend (127.0.0.1:5000 by default)
+  ├─ yt-dlp / aria2c / libtorrent download workers
+  ├─ SQLite download history
+  └─ Local settings and selected download folder
+```
+
+- The extension requests access to all websites so it can inspect video elements and detect media streams. Its `webRequest` permission is used for stream capture.
+- The backend listens on the loopback interface. Download requests go from the backend to the media host/CDN; update checks may contact GitHub.
+- Download history and settings are stored locally. Downloaded files are saved to the configured folder.
+- The Chrome/Edge/Brave and Firefox extensions use separate manifests and browser APIs; load the folder for the browser you use.
+
 ---
 
 ## 🚀 Quick Start
@@ -129,10 +151,14 @@ web-ext build         # creates a .zip for submission to addons.mozilla.org
 | Manifest version | **V3** | **V2** |
 | Background | `service_worker` | `scripts: ["background.js"]` |
 | Toolbar action | `chrome.action` | `chrome.browserAction` |
-| Popup open API | `chrome.action.openPopup` ✅ | Not supported in MV2 ❌ |
+| Popup open API | `chrome.action.openPopup` | `browser.browserAction.openPopup` (opens in a tab if unavailable or rejected) |
 | Per-tab badge | `setBadgeText({ tabId })` | Global badge (MV2 limitation) |
 | URL check | `chrome-extension://` | `moz-extension://` |
 | Min browser version | Chrome 88+ | Firefox 109+ |
+
+### Permissions
+
+The extension uses `storage` for preferences and per-tab stream state, `tabs`/`activeTab` to work with the current page, and `webRequest` plus `<all_urls>` access to detect media requests across sites. Clipboard permissions support the paste controls. Review these permissions and install the extension only from a source you trust.
 
 ---
 
@@ -172,6 +198,14 @@ web-ext build         # creates a .zip for submission to addons.mozilla.org
 - Configure: simultaneous downloads, connection threads, default format/quality, download folder.
 - Server status indicator is now **inside** the settings panel — no longer blocks popup open.
 
+### Troubleshooting
+
+- **Backend appears offline:** Start the backend with the platform launcher, then check `http://127.0.0.1:5000/health`. If you changed the server port, confirm the extension uses the same port.
+- **Video badge does not appear:** Confirm the badge is enabled in Settings, reload the extension, then refresh the media page.
+- **HLS stream is not detected:** Reload the page, start playback, wait a few seconds, and check that HLS detection is enabled and no site rule disables it.
+- **Firefox extension disappears after restart:** Temporary add-ons are removed by Firefox on restart; use the documented `web-ext` workflow for development or package the add-on for permanent installation.
+- **Downloads fail during merging or acceleration:** Check that the required download tools are available. `ffmpeg` is recommended for merging/conversion, and `aria2c` for multi-connection acceleration.
+
 ---
 
 ## 📁 Project Structure
@@ -181,12 +215,18 @@ STU_Media_Downloader/
 ├── Linux_start_downloader.sh       # Linux launcher (with auto-update)
 ├── Linux_start_background.sh       # Linux silent background launcher
 ├── Linux_stop_downloader.sh        # Linux stop script
+├── Linux_install_shortcut.sh       # Install Linux application-menu/desktop shortcuts
+├── Linux_uninstall_shortcut.sh     # Remove Linux shortcuts
 ├── Windows_start_downloader.bat    # Windows launcher
 ├── Windows_start_hidden.vbs        # Windows 1-click invisible background launcher
 ├── Windows_stop_downloader.bat     # Windows stop script
+├── Windows_install_shortcut.bat    # Install Windows shortcuts
+├── Windows_uninstall_shortcut.bat  # Remove Windows shortcuts
 ├── macOS_start_downloader.command  # macOS launcher
 ├── macOS_stop_downloader.command   # macOS stop script
-├── STU-Media-Downloader.desktop    # Linux desktop shortcut
+├── macOS_install_shortcut.command # Install macOS shortcuts
+├── macOS_uninstall_shortcut.command # Remove macOS shortcuts
+├── LICENSE
 │
 ├── backend/
 │   ├── app.py                     # Flask server, download engine, SSE, aria2c endpoints
@@ -194,7 +234,7 @@ STU_Media_Downloader/
 │   ├── bin/                       # Self-healed binaries (yt-dlp, aria2c)
 │   ├── Downloads/                 # Default media output directory
 │   └── tests/
-│       └── test_backend.py        # Pytest suite (15 unit tests)
+│       └── test_backend.py        # Backend pytest suite (22 tests)
 │
 ├── extension/                     # ── Chrome / Edge / Brave (Manifest V3) ──
 │   ├── manifest.json              #   MV3 config: service_worker, action, host_permissions
@@ -213,11 +253,13 @@ STU_Media_Downloader/
 │   ├── content.css                #   Same as Chrome (compatible)
 │   ├── popup.html                 #   Same as Chrome (compatible)
 │   ├── popup.css                  #   Same as Chrome (compatible)
-│   ├── popup.js                   #   Chrome version + badgeApi shim + setHtml() safe renderer (v1.2.1)
+│   ├── popup.js                   #   Firefox popup logic + MV2 badge API + safe renderer (v1.2.3)
 │   └── icons/                     #   Same icons (compatible)
 │
 └── README.md
 ```
+
+The Linux `.desktop` shortcut is generated and installed by the shortcut installer; it is not a source file at the repository root.
 
 ---
 
@@ -231,14 +273,16 @@ STU_Media_Downloader/
 | `POST` | `/aria2-download` | **NEW** — Direct `aria2c` download (torrent/FTP/HTTP) |
 | `POST` | `/cancel/<task_id>` | Cancel active download, remove partial files |
 | `GET` | `/progress-stream/<task_id>` | SSE live speed, percent, ETA stream |
+| `GET` | `/active-tasks` | List active and queued download tasks |
 | `GET` | `/history` | Paginated history with search & status filter |
 | `DELETE` | `/history/<id>` | Delete a history entry |
 | `POST` | `/history/clear` | Clear all history |
 | `GET/POST` | `/settings` | Read or update user preferences |
 | `GET` | `/app-version` | App version, dev status, repository metadata |
-| `POST` | `/check-app-update` | Check GitHub for app updates |
+| `GET/POST` | `/check-app-update` | Check GitHub for app updates |
 | `POST` | `/apply-app-update` | Pull latest changes (git installs only) |
-| `POST` | `/check-updates` | On-demand `yt-dlp -U` update |
+| `GET/POST` | `/check-updates` | On-demand `yt-dlp -U` update |
+| `POST` | `/dismiss-update-notification` | Dismiss the engine update notification |
 | `POST` | `/shutdown` | Cleanly stop the backend server |
 | `POST` | `/open-folder` | Open enclosing folder in OS file manager |
 | `GET/POST` | `/pick-folder` | Native OS folder picker dialog |
@@ -248,15 +292,36 @@ STU_Media_Downloader/
 
 ## 🧪 Running Tests
 
+The platform launchers create `backend/venv` and install the Python dependencies on first run. For a manual development setup:
+
 ```bash
-./backend/venv/bin/pytest backend/tests/test_backend.py -v
+python3 -m venv backend/venv
+./backend/venv/bin/python -m pip install -r backend/requirements.txt
+./backend/venv/bin/python -m pytest backend/tests/test_backend.py -v
 ```
 
-17 tests covering: health endpoints, database operations, path-traversal security, task cancellation, settings persistence, server shutdown, app update checks, folder picker, clipboard reading, and history category & status query filters.
+On Windows, use `python -m venv backend\venv`, then `backend\venv\Scripts\python -m pip install -r backend\requirements.txt` and `backend\venv\Scripts\python -m pytest backend\tests\test_backend.py -v`.
+
+The 22 backend tests cover health endpoints, database operations, path-traversal security, task cancellation and queue behavior, settings persistence, server shutdown, app update checks, folder picker, clipboard reading, and history filters. The browser extension currently relies on manual smoke testing; test the Chrome/Edge and Firefox builds separately because their manifests and background APIs differ.
 
 ---
 
 ## 📋 Changelog
+
+### v1.2.3 — Firefox Popup Media Handoff
+
+- **🦊 Same-window popup:** Clicking the detected-media badge opens the Firefox browser-action popup instead of a separate tab.
+- **🎬 Reliable media handoff:** The detected media URL is sent to the background script, persisted, and loaded into the popup for automatic scanning.
+- **⚙️ Firefox MV2 startup resilience:** Settings storage reads use callbacks, and settings-load errors no longer prevent detected-media initialization.
+
+### v1.2.2 — Queue Reliability & Popup UX — Chrome & Firefox
+
+- **⚡ Reliable concurrent-download limits:** Changing the limit keeps already-active downloads counted and holds queued tasks until slots are available.
+- **🛑 Queue cancellation cleanup:** Cancelled tasks disappear from the active queue and queue counts update correctly; queued cancellations remain in history.
+- **🦊 Firefox current-tab fix:** Active tab lookup uses Firefox-compatible callbacks; invalid site rules fall back to default settings instead of stopping the scan.
+- **🧰 Simpler popup controls:** Advanced options are collapsed by default, keeping the primary download flow focused.
+- **⚙️ More reliable backend lifecycle:** Finished-task records are bounded, shutdown is blocked while work is queued or running, and regression tests cover these cases.
+- **🧪 Validation:** Backend test suite passes with 22 tests.
 
 ### v1.2.1 — Security Fixes (innerHTML → Safe DOM API) — Chrome & Firefox
 **Released:** September 2026

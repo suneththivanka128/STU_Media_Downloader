@@ -17,14 +17,16 @@ import json
 import time
 import shutil
 import hashlib
+import urllib.parse
 import platform
 import subprocess
 import atexit
 import threading
+import socket
 from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
-from threading import Lock, Semaphore
+from threading import Condition, Lock
 
 from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
@@ -115,7 +117,14 @@ DEFAULT_SETTINGS = {
     "default_connections": 16,
     "default_format": "mp4",
     "default_quality": "best",
-    "download_dir": ""
+    "download_dir": "",
+    "server_port": 5000,
+    "overlay_badge_enabled": True,
+    "overlay_badge_opacity": 90,
+    "overlay_badge_style": "full",
+    "overlay_badge_mode": "direct",
+    "hls_detection_enabled": True,
+    "site_rules": [],
 }
 
 def load_settings():
@@ -163,6 +172,22 @@ ytdlp_update_state = {
 ALLOWED_ORIGIN = os.environ.get("EXTENSION_ORIGIN", "*")
 
 
+def find_available_port(preferred_port=5000):
+    """Return preferred_port if free, otherwise the next free port up to 5010."""
+    try:
+        preferred_port = int(preferred_port)
+    except (TypeError, ValueError):
+        preferred_port = 5000
+    preferred_port = max(1024, min(preferred_port, 65535))
+
+    for port in range(preferred_port, min(preferred_port + 11, 65536)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.2)
+            if sock.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    raise RuntimeError("No available local server port found between 5000 and 5010.")
+
+
 # ============================================================
 # 2. FLASK APP + CORS
 # ============================================================
@@ -173,8 +198,9 @@ if ALLOWED_ORIGIN == "*":
 else:
     CORS(app, origins=[ALLOWED_ORIGIN])
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 APP_GITHUB_REPO = "suneththivanka128/STU_Media_Downloader"
+SERVER_PORT = 5000
 
 
 def is_dev_mode() -> bool:
@@ -304,10 +330,10 @@ TOOL_DOWNLOAD_URLS = {
             "sha256": None,
         },
         "Linux": {
-            "url": "https://github.com/q3aql/aria2-static-builds/releases/download/v1.37.0/aria2-1.37.0-linux-gnu-64bit-build1.tar.bz2",
+            "url": "https://github.com/dmesg00/aria2-static-builds/releases/download/v1.37.0/aria2-1.37.0-linux-gnu-64bit-build1.tar.bz2",
             "archive_type": "tar.bz2",
             "inner_path": "aria2c",
-            "sha256": None,
+            "sha256": "80c0a04aabaedf1f3cf8ec77861547823b7ecc317fb61220b06c28edf97bb964",
         },
         "Darwin": {
             "url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-osx-darwin.tar.bz2",
@@ -500,16 +526,49 @@ def _download_tool(tool_name: str) -> str:
 MAX_WORKERS = 10
 executor = ThreadPoolExecutor(max_workers=MAX_WORKERS)
 
-download_concurrency_lock = Lock()
-download_semaphore = Semaphore(current_settings.get("max_concurrent_downloads", 3))
+
+class DownloadConcurrencyLimiter:
+    def __init__(self, limit: int):
+        self._condition = Condition()
+        self._limit = self._normalize_limit(limit)
+        self._active = 0
+
+    @staticmethod
+    def _normalize_limit(limit: int) -> int:
+        return max(1, min(MAX_WORKERS, int(limit)))
+
+    def set_limit(self, limit: int):
+        with self._condition:
+            self._limit = self._normalize_limit(limit)
+            self._condition.notify_all()
+
+    def acquire(self, timeout=None) -> bool:
+        with self._condition:
+            if not self._condition.wait_for(lambda: self._active < self._limit, timeout):
+                return False
+            self._active += 1
+            return True
+
+    def release(self):
+        with self._condition:
+            if self._active == 0:
+                raise ValueError("release called without a matching acquire")
+            self._active -= 1
+            self._condition.notify_all()
+
+
+download_limiter = DownloadConcurrencyLimiter(
+    current_settings.get("max_concurrent_downloads", 3)
+)
 
 def update_concurrency_limit(new_limit: int):
-    global download_semaphore
-    with download_concurrency_lock:
-        download_semaphore = Semaphore(max(1, min(10, new_limit)))
+    download_limiter.set_limit(new_limit)
 
 active_downloads = {}
 active_downloads_lock = Lock()
+TERMINAL_DOWNLOAD_STATUSES = {"completed", "failed", "cancelled"}
+MAX_RETAINED_FINISHED_DOWNLOADS = 100
+_finished_downloads = {}
 
 active_processes = {}
 active_processes_lock = Lock()
@@ -538,6 +597,14 @@ def _update_progress(task_id, **kwargs):
     with active_downloads_lock:
         active_downloads.setdefault(task_id, {})
         active_downloads[task_id].update(kwargs)
+        if active_downloads[task_id].get("status") in TERMINAL_DOWNLOAD_STATUSES:
+            _finished_downloads.setdefault(task_id, time.monotonic())
+            while len(_finished_downloads) > MAX_RETAINED_FINISHED_DOWNLOADS:
+                oldest_id = min(_finished_downloads, key=_finished_downloads.get)
+                _finished_downloads.pop(oldest_id, None)
+                active_downloads.pop(oldest_id, None)
+        else:
+            _finished_downloads.pop(task_id, None)
 
 
 def _enqueue(task_id):
@@ -580,9 +647,44 @@ def _cleanup_partial_files(started_after: float):
         print(f"[Cleanup] Removed {len(removed)} partial file(s): {removed}")
 
 
-def run_download_task(task_id, url, output_format, quality, connections, custom_title=None, thumbnail_url=None, referer=None):
+def _safe_download_name(value: str, fallback: str = "Media") -> str:
+    safe = re.sub(r'[<>:"/\\|?*]', "_", str(value or "").strip())
+    safe = re.sub(r"[\x00-\x1f]", "_", safe)
+    safe = re.sub(r"\s+", " ", safe).strip(" .")
+    safe = re.sub(r"_+", "_", safe)
+    return (safe or fallback).strip()[:80]
+
+
+def derive_hls_download_name(url: str, custom_title: str = "", task_id: str = "") -> str:
+    generic_titles = {"", "hls stream", "hls stream (m3u8)", "video stream", "dash stream"}
+    title = str(custom_title or "").strip()
+
+    if title.lower() in generic_titles:
+        title = ""
+
+    if not title:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            path_stem = Path(urllib.parse.unquote(parsed.path)).stem
+            path_stem = _safe_download_name(path_stem, "")
+            host = _safe_download_name(parsed.hostname or "", "")
+            generic_stems = {"", "index", "master", "playlist", "video", "manifest"}
+            if path_stem and path_stem.lower() not in generic_stems:
+                title = path_stem
+            elif host:
+                title = f"{host}_{path_stem}" if path_stem else host
+        except Exception:
+            title = ""
+
+    title = _safe_download_name(title, "HLS_Stream")
+    unique_source = f"{url}|{task_id}|{time.time_ns()}"
+    unique_suffix = hashlib.sha1(unique_source.encode("utf-8")).hexdigest()[:8]
+    return f"{title}_{unique_suffix}"
+
+
+def run_download_task(task_id, url, output_format, quality, connections, custom_title=None, thumbnail_url=None, referer=None, use_aria2=None):
     # Wait for concurrency slot
-    acquired = download_semaphore.acquire(timeout=None)
+    acquired = download_limiter.acquire(timeout=None)
     
     try:
         _dequeue(task_id)
@@ -602,24 +704,32 @@ def run_download_task(task_id, url, output_format, quality, connections, custom_
             )
             return
 
-        # Build output template. For HLS/M3U8 streams the title sent by the
-        # popup is the generic "HLS Stream" placeholder — append a timestamp
-        # so every HLS download gets a unique filename and never conflicts.
+        # Build a collision-free output name for HLS/M3U8/DASH/TS streams.
+        # Prefer a useful title or URL basename/master name, then append a
+        # short hash so repeated downloads of the same stream do not collide.
+        _is_hls_url = (
+            ".m3u8" in url.lower() or
+            ".mpd" in url.lower() or
+            "/hls/" in url.lower() or
+            "/dash/" in url.lower() or
+            ".ts" in url.lower()
+        )
         _is_hls_generic = (
             not custom_title or
             custom_title.strip().lower() in ("hls stream", "hls stream (m3u8)", "")
         )
-        if _is_hls_generic:
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_template = str(DOWNLOADS_DIR / f"HLS_Stream_{ts}.%(ext)s")
+        if _is_hls_url:
+            hls_name = derive_hls_download_name(url, "" if _is_hls_generic else custom_title, task_id)
+            output_template = str(DOWNLOADS_DIR / f"{hls_name}.%(ext)s")
+            display_name = hls_name
         else:
             output_template = str(DOWNLOADS_DIR / "%(title).80s.%(ext)s")
+            display_name = custom_title or "Media File"
 
         cmd = [
             yt_dlp_path, url,
             "-o", output_template,
             "--no-mtime",
-            "--no-overwrites",        # skip if exact same file exists (safety net)
             "--trim-filenames", "60",
             "--concurrent-fragments", str(connections),
             *ytdlp_impersonate_flags(),
@@ -638,6 +748,17 @@ def run_download_task(task_id, url, output_format, quality, connections, custom_
                     cmd.extend(["--referer", f"{parsed_u.scheme}://{parent_domain}/"])
             except Exception:
                 pass
+
+        if use_aria2:
+            try:
+                aria2c_path = get_tool_path("aria2c")
+                cmd.extend([
+                    "--external-downloader", aria2c_path,
+                    "--external-downloader-args",
+                    f"-x{connections} -s{connections} -k1M --allow-overwrite=true",
+                ])
+            except Exception as exc:
+                print(f"[aria2c] Per-site acceleration unavailable: {exc}")
 
         if output_format.lower() in ("mp3", "m4a", "wav", "flac", "aac", "opus"):
             cmd.extend(["-x", "--audio-format", output_format.lower()])
@@ -667,11 +788,11 @@ def run_download_task(task_id, url, output_format, quality, connections, custom_
             speed="0 KiB/s",
             size="--",
             eta="--",
-            title=custom_title or "Media File",
+            title=display_name,
             thumbnail_url=thumbnail_url
         )
 
-        final_title, final_path, final_size = custom_title or url, "", 0.0
+        final_title, final_path, final_size = display_name, "", 0.0
         process = None
         error_output_lines = []
 
@@ -799,7 +920,7 @@ def run_download_task(task_id, url, output_format, quality, connections, custom_
             )
     finally:
         if acquired:
-            download_semaphore.release()
+            download_limiter.release()
 
 
 # ============================================================
@@ -814,6 +935,7 @@ def health():
         "os": platform.system(),
         "app_version": APP_VERSION,
         "is_dev": is_dev_mode(),
+        "server_port": SERVER_PORT,
         "tools": {
             "yt_dlp": bool(shutil.which("yt-dlp") or yt_dlp_bin.exists()),
             "aria2c": bool(shutil.which("aria2c")),
@@ -1027,7 +1149,10 @@ def settings_endpoint():
 def shutdown_server():
     """Cleanly shut down the STU Media Downloader backend server."""
     with active_downloads_lock:
-        running = [tid for tid, info in active_downloads.items() if info.get("status") == "downloading"]
+        running = [
+            tid for tid, info in active_downloads.items()
+            if info.get("status") in ("queued", "downloading")
+        ]
 
     data = request.get_json(silent=True) or {}
     if running and not data.get("force"):
@@ -1174,8 +1299,10 @@ def start_download():
     title = data.get("title")
     thumbnail_url = data.get("thumbnail_url")
     referer = data.get("referer", "")  # page URL used as HTTP Referer header
+    use_aria2 = bool(data.get("use_aria2", False))
 
     with active_downloads_lock:
+        _finished_downloads.pop(task_id, None)
         active_downloads[task_id] = {
             "task_id": task_id,
             "status": "queued",
@@ -1185,12 +1312,14 @@ def start_download():
             "eta": "--",
             "title": title or url,
             "thumbnail_url": thumbnail_url,
-            "url": url
+            "url": url,
+            "file_format": output_format,
+            "quality": quality,
         }
     _enqueue(task_id)
 
     executor.submit(
-        run_download_task, task_id, url, output_format, quality, connections, title, thumbnail_url, referer
+        run_download_task, task_id, url, output_format, quality, connections, title, thumbnail_url, referer, use_aria2
     )
 
     with active_downloads_lock:
@@ -1246,7 +1375,7 @@ def run_libtorrent_task(task_id: str, url: str, title: str, acquired_sem: bool =
     """
     acquired = False
     if not acquired_sem:
-        acquired = download_semaphore.acquire(timeout=None)
+        acquired = download_limiter.acquire(timeout=None)
     else:
         acquired = True
 
@@ -1443,7 +1572,7 @@ def run_libtorrent_task(task_id: str, url: str, title: str, acquired_sem: bool =
         acquired = False
     finally:
         if acquired:
-            download_semaphore.release()
+            download_limiter.release()
 
 
 def run_aria2_task(task_id: str, url: str, title: str, acquired_sem: bool = False):
@@ -1457,7 +1586,7 @@ def run_aria2_task(task_id: str, url: str, title: str, acquired_sem: bool = Fals
     """
     acquired = False
     if not acquired_sem:
-        acquired = download_semaphore.acquire(timeout=None)
+        acquired = download_limiter.acquire(timeout=None)
     else:
         acquired = True
 
@@ -1671,7 +1800,7 @@ def run_aria2_task(task_id: str, url: str, title: str, acquired_sem: bool = Fals
         _update_progress(task_id, status="failed", error=str(e))
     finally:
         if acquired:
-            download_semaphore.release()
+            download_limiter.release()
 
 
 @app.route("/aria2-download", methods=["POST"])
@@ -1696,7 +1825,10 @@ def start_aria2_download():
 
     task_id = str(int(time.time() * 1000))
 
+    is_torrent = url.startswith("magnet:") or url.lower().endswith(".torrent")
+
     with active_downloads_lock:
+        _finished_downloads.pop(task_id, None)
         active_downloads[task_id] = {
             "task_id": task_id,
             "status": "queued",
@@ -1707,10 +1839,11 @@ def start_aria2_download():
             "title": title,
             "thumbnail_url": None,
             "url": url,
+            "file_format": "torrent" if is_torrent else "auto",
+            "quality": "best",
         }
     _enqueue(task_id)
 
-    is_torrent = url.startswith("magnet:") or url.lower().endswith(".torrent")
     if is_torrent and LIBTORRENT_AVAILABLE:
         executor.submit(run_libtorrent_task, task_id, url, title)
     else:
@@ -1725,11 +1858,31 @@ def start_aria2_download():
 
 @app.route("/cancel/<task_id>", methods=["POST"])
 def cancel_download(task_id):
+    queued_task = None
     with active_downloads_lock:
-        if task_id in active_downloads:
-            active_downloads[task_id]["status"] = "cancelled"
+        task = active_downloads.get(task_id)
+        if task:
+            if task.get("status") == "queued":
+                queued_task = dict(task)
+            task["status"] = "cancelled"
+
+    if task:
+        _update_progress(task_id, status="cancelled")
 
     _dequeue(task_id)
+
+    if queued_task:
+        write_history_entry(
+            title=queued_task.get("title") or queued_task.get("url"),
+            source_url=queued_task.get("url"),
+            thumbnail_url=queued_task.get("thumbnail_url"),
+            file_path="",
+            file_format=queued_task.get("file_format", "mp4"),
+            quality=queued_task.get("quality", "best"),
+            file_size_mb=0,
+            status="Cancelled",
+            error_message="Cancelled by user",
+        )
 
     with active_processes_lock:
         proc = active_processes.get(task_id)
@@ -2285,11 +2438,18 @@ if __name__ == "__main__":
     check_and_update_ytdlp()
     verify_external_tools()
 
+    preferred_port = load_settings().get("server_port", 5000)
+    try:
+        SERVER_PORT = find_available_port(preferred_port)
+    except RuntimeError as exc:
+        print(f"⚠️ [STU Media Downloader] {exc}")
+        sys.exit(1)
+
     if "--prod" in sys.argv:
         from waitress import serve
-        print("⚡ [STU Media Downloader] Running in production mode via Waitress on http://127.0.0.1:5000")
-        serve(app, host="127.0.0.1", port=5000, threads=8)
+        print(f"⚡ [STU Media Downloader] Running in production mode via Waitress on http://127.0.0.1:{SERVER_PORT}")
+        serve(app, host="127.0.0.1", port=SERVER_PORT, threads=8)
     else:
-        print("⚡ [STU Media Downloader] Running in development mode on http://127.0.0.1:5000")
-        app.run(host="127.0.0.1", port=5000, debug=True, threaded=True)
+        print(f"⚡ [STU Media Downloader] Running in development mode on http://127.0.0.1:{SERVER_PORT}")
+        app.run(host="127.0.0.1", port=SERVER_PORT, debug=True, threaded=True)
 

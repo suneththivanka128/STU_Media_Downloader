@@ -3,22 +3,55 @@ import sys
 import json
 import pytest
 from pathlib import Path
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 # Add backend directory to sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app import app, init_db, write_history_entry, SessionLocal, DownloadHistory, DOWNLOADS_DIR, APP_VERSION
+import app as backend_app
+from app import app, init_db, write_history_entry, DownloadHistory, DOWNLOADS_DIR, APP_VERSION
 
 
 @pytest.fixture(autouse=True)
 def isolate_settings_file(tmp_path, monkeypatch):
     test_settings_file = tmp_path / "test_settings.json"
     monkeypatch.setattr("app.SETTINGS_FILE", test_settings_file)
+    test_engine = create_engine(f"sqlite:///{tmp_path / 'history.db'}", echo=False, future=True)
+    monkeypatch.setattr(backend_app, "engine", test_engine)
+    monkeypatch.setattr(
+        backend_app,
+        "SessionLocal",
+        sessionmaker(bind=test_engine, expire_on_commit=False),
+    )
+    monkeypatch.setattr(backend_app.executor, "submit", lambda *args, **kwargs: None)
+
+    with backend_app.active_downloads_lock:
+        backend_app.active_downloads.clear()
+        backend_app._finished_downloads.clear()
+    with backend_app._queue_lock:
+        backend_app._queue_order.clear()
+    with backend_app.active_processes_lock:
+        backend_app.active_processes.clear()
+
     from app import _get_default_downloads_dir
     default_dir = _get_default_downloads_dir()
     monkeypatch.setattr("app.DOWNLOADS_DIR", default_dir)
     yield
+    test_engine.dispose()
     monkeypatch.setattr("app.DOWNLOADS_DIR", default_dir)
+
+
+def test_hls_download_names_are_unique_and_url_derived():
+    from app import derive_hls_download_name
+
+    master_url = "https://cdn.example.com/live/master.m3u8?token=abc"
+    first = derive_hls_download_name(master_url, "HLS Stream", "1796000000001")
+    second = derive_hls_download_name(master_url, "HLS Stream", "1796000000002")
+
+    assert "master" in first.lower()
+    assert first != second
+    assert len(first) <= 100
 
 
 @pytest.fixture
@@ -30,9 +63,10 @@ def client():
 
 
 
-def test_db_init_and_write():
+def test_db_init_and_write(tmp_path):
     init_db()
-    session = SessionLocal()
+    assert Path(backend_app.engine.url.database) == tmp_path / "history.db"
+    session = backend_app.SessionLocal()
     try:
         write_history_entry(
             title="Test Video Title",
@@ -145,6 +179,58 @@ def test_cancel_task(client):
     res_cancel = client.post(f"/cancel/{task_id}")
     assert res_cancel.status_code == 200
     assert res_cancel.get_json()["success"] is True
+    session = backend_app.SessionLocal()
+    try:
+        entry = session.query(DownloadHistory).filter_by(
+            source_url="https://example.com/cancel_test.mp4"
+        ).first()
+        assert entry is not None
+        assert entry.status == "Cancelled"
+    finally:
+        session.close()
+
+
+def test_cancel_queued_torrent_records_history(client):
+    url = "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&dn=Ubuntu"
+    res = client.post("/aria2-download", json={"url": url})
+    task_id = res.get_json()["task_id"]
+
+    res_cancel = client.post(f"/cancel/{task_id}")
+    assert res_cancel.status_code == 200
+
+    session = backend_app.SessionLocal()
+    try:
+        entry = session.query(DownloadHistory).filter_by(source_url=url).first()
+        assert entry is not None
+        assert entry.status == "Cancelled"
+        assert entry.file_format == "torrent"
+    finally:
+        session.close()
+
+
+def test_finished_download_records_are_bounded(monkeypatch):
+    monkeypatch.setattr(backend_app, "MAX_RETAINED_FINISHED_DOWNLOADS", 2)
+    with backend_app.active_downloads_lock:
+        backend_app.active_downloads["still-running"] = {"status": "downloading"}
+
+    for task_id in ("finished-1", "finished-2", "finished-3"):
+        backend_app._update_progress(task_id, status="completed")
+
+    with backend_app.active_downloads_lock:
+        assert "finished-1" not in backend_app.active_downloads
+        assert "finished-2" in backend_app.active_downloads
+        assert "finished-3" in backend_app.active_downloads
+        assert "still-running" in backend_app.active_downloads
+
+
+def test_shutdown_refuses_queued_tasks(client):
+    with backend_app.active_downloads_lock:
+        backend_app.active_downloads["queued-task"] = {"status": "queued"}
+
+    res = client.post("/shutdown")
+
+    assert res.status_code == 409
+    assert res.get_json()["active_count"] == 1
 
 
 def test_settings_endpoints(client, tmp_path):
@@ -165,6 +251,22 @@ def test_settings_endpoints(client, tmp_path):
     assert res_post.get_json()["success"] is True
     assert res_post.get_json()["settings"]["max_concurrent_downloads"] == 4
     assert res_post.get_json()["settings"]["download_dir"] == custom_dir
+
+
+def test_concurrency_limit_change_respects_already_active_downloads():
+    limiter = backend_app.DownloadConcurrencyLimiter(2)
+    assert limiter.acquire(timeout=0)
+    assert limiter.acquire(timeout=0)
+
+    limiter.set_limit(1)
+    assert not limiter.acquire(timeout=0)
+
+    limiter.release()
+    assert not limiter.acquire(timeout=0)
+
+    limiter.release()
+    assert limiter.acquire(timeout=0)
+    limiter.release()
 
 
 def test_update_endpoints(client):
@@ -299,6 +401,7 @@ def test_get_clipboard(client):
 def test_torrent_download_routing(client, monkeypatch):
     # Mock run_libtorrent_task and run_aria2_task to verify routing
     called = []
+    submitted = []
     def mock_libtorrent(task_id, url, title, acquired_sem=False):
         called.append(("libtorrent", url))
 
@@ -307,6 +410,11 @@ def test_torrent_download_routing(client, monkeypatch):
 
     monkeypatch.setattr("app.run_libtorrent_task", mock_libtorrent)
     monkeypatch.setattr("app.run_aria2_task", mock_aria2)
+    monkeypatch.setattr(
+        backend_app.executor,
+        "submit",
+        lambda fn, *args, **kwargs: submitted.append((fn, args)),
+    )
 
     # Test Torrent link (Magnet)
     res1 = client.post("/aria2-download", json={"url": "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&dn=Ubuntu"})
@@ -319,6 +427,10 @@ def test_torrent_download_routing(client, monkeypatch):
     assert res2.status_code == 200
     data2 = res2.get_json()
     assert data2["status"] == "queued"
+    assert submitted[0][0] is (
+        mock_libtorrent if backend_app.LIBTORRENT_AVAILABLE else mock_aria2
+    )
+    assert submitted[1][0] is mock_aria2
 
 
 

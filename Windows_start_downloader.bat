@@ -6,15 +6,27 @@ echo ==================================================
 echo ⚡ STU Media Downloader
 echo ==================================================
 
-if not exist "backend\venv\Scripts\python.exe" (
+set "VENV_PYTHON=backend\venv\Scripts\python.exe"
+if exist "%VENV_PYTHON%" (
+    "%VENV_PYTHON%" -c "import sys" >nul 2>&1
+    if not errorlevel 1 goto venv_ready
+)
+
+if exist "backend\venv" (
+    echo ⚠️ Existing virtual environment is not usable on this computer. Recreating it...
+    rmdir /s /q "backend\venv"
+)
+
+(
     echo 📦 Initializing virtual environment...
     python -m venv backend\venv
     call backend\venv\Scripts\activate
     pip install --upgrade pip
     pip install -r backend\requirements.txt
-) else (
-    call backend\venv\Scripts\activate
 )
+
+:venv_ready
+call backend\venv\Scripts\activate
 
 echo 🔍 Checking for yt-dlp updates (yt-dlp -U)...
 backend\venv\Scripts\yt-dlp.exe -U
